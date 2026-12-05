@@ -5,13 +5,15 @@
 配套文档见 docs/portal/。设计取向：
 
   * 只读 —— 不调用任何会改数据的接口（addclicktimes.jsp / datainput.jsp 一律不碰）。
-  * 只认 Cookie —— 门户全站需要登录，浏览器登录后把 JSESSIONID 拷过来即可，
-    客户端不处理账号密码，避免把密码带进脚本。
+  * 两种登录方式 —— 可以直接填浏览器里的 JSESSIONID，也可以给学号密码，
+    由客户端走统一认证自己换会话；两者都支持时 Cookie 优先。
   * 慢 —— 默认请求间隔 1.5 秒，站点有频率限制，别写高并发。
 
 用法：
 
     export BUPT_COOKIE="JSESSIONID=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    # 或者
+    export BUPT_USER=2026xxxxxx BUPT_PWD=****
 
     python bupt_portal.py --columns                 # 已知栏目
     python bupt_portal.py -p 1                      # 校内通知第 1 页
@@ -28,11 +30,16 @@
         for row in portal.pages("1-3"):
             print(row["date"], row["title"])
         print(portal.detail(137558)["text"][:200])
+
+    # 或者用账号密码
+    with Portal.from_credentials("2026xxxxxx", "****", tree=1154) as portal:
+        print(len(portal.pages("1")))
 """
 
 from __future__ import annotations
 
 import argparse
+import http.cookiejar
 import json
 import os
 import re
@@ -44,7 +51,7 @@ import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 BASE = "http://my.bupt.edu.cn"
 OWNER = "1664271694"                      # 站点在点击量等接口里用的固定 owner
@@ -126,34 +133,142 @@ def _normalise_cookie(cookie):
     return text
 
 
+def _fill_jar(jar, cookie):
+    """把 'a=1; b=2' 这样的串灌进 cookie jar，作用域限定在门户域。"""
+    for part in cookie.split(";"):
+        if "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        name, value = name.strip(), value.strip()
+        if not name:
+            continue
+        jar.set_cookie(http.cookiejar.Cookie(
+            version=0, name=name, value=value, port=None, port_specified=False,
+            domain="my.bupt.edu.cn", domain_specified=False, domain_initial_dot=False,
+            path="/", path_specified=True, secure=False, expires=None,
+            discard=True, comment=None, comment_url=None, rest={}, rfc2109=False))
+
+
 # ------------------------------------------------------------------ 会话
 
 class Portal:
     """一个栏目（tree）的只读查询门面。"""
 
-    def __init__(self, cookie="", tree=DEFAULT_TREE, timeout=20.0, delay=DEFAULT_DELAY):
+    def __init__(self, cookie="", tree=DEFAULT_TREE, timeout=20.0, delay=DEFAULT_DELAY,
+                 user="", password=""):
         self.tree = int(tree)
         self.delay = float(delay)
         self.column = COLUMNS.get(self.tree, dict(
             name="栏目%s" % self.tree, list="list.jsp",
             detail="xntz_content.jsp", per_page=20))
-        self._cookie = _normalise_cookie(cookie)
         self.timeout = float(timeout)
+        self.user = (user or "").strip()
+        self.password = password or ""
+        self._login_task = None
+
+        self._jar = http.cookiejar.CookieJar()
         self._opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=_ssl_context()))
+            urllib.request.HTTPSHandler(context=_ssl_context()),
+            urllib.request.HTTPCookieProcessor(self._jar))
+        if cookie:
+            _fill_jar(self._jar, _normalise_cookie(cookie))
 
     @classmethod
     def from_cookie(cls, cookie, tree=DEFAULT_TREE, **kwargs):
         return cls(cookie, tree, **kwargs)
 
+    @classmethod
+    def from_credentials(cls, user, password, tree=DEFAULT_TREE, **kwargs):
+        """用统一认证账号登录，首次请求时自动完成。"""
+        return cls("", tree, user=user, password=password, **kwargs)
+
     @property
     def name(self):
         return self.column["name"]
+
+    @property
+    def can_authenticate(self):
+        return self._has_session_cookie() or bool(self.user and self.password)
+
+    def _has_session_cookie(self):
+        for item in self._jar:
+            if item.name.upper() == "JSESSIONID" and "my.bupt" in (item.domain or ""):
+                return True
+        return False
+
+    def ensure_session(self):
+        """没有会话时用账号密码登录；并发调用只会登录一次。"""
+        if self._has_session_cookie():
+            return
+        if not (self.user and self.password):
+            raise PortalError("缺少登录信息：需要 cookie，或学号 + 密码")
+        if self._login_task is None:
+            try:
+                self.login()
+            except Exception:
+                self._login_task = None
+                raise
+        return
+
+    def login(self):
+        """走统一认证拿门户会话。
+
+        链路：/list.jsp -> clogin.jsp -> CAS 登录页 -> POST 账号密码
+              -> 带 ticket 回跳 clogin.jsp（服务端换票）-> 目标页 + JSESSIONID
+        登录表单被拒时 CAS 返回 401 并停在登录页，据此判断成败。
+        """
+        if self._has_session_cookie():
+            return
+        probe = urllib.request.Request(
+            LIST_URL + "?urltype=tree.TreeTempUrl&wbtreeid=%d" % self.tree,
+            headers={"User-Agent": UA, "Accept": "text/html"})
+        with self._opener.open(probe, timeout=self.timeout) as response:
+            page = response.read().decode("utf-8", "replace")
+            login_url = response.geturl()
+
+        if "authserver/login" not in login_url:
+            return
+
+        execution = re.search(r'name="execution"\s+value="([^"]+)"', page)
+        if execution is None:
+            raise PortalError("没拿到统一认证登录页（execution 缺失）")
+
+        form = urllib.parse.urlencode({
+            "username": self.user,
+            "password": self.password,
+            "execution": execution.group(1),
+            "_eventId": "submit",
+            "submit": "登录",
+        }).encode("utf-8")
+        post = urllib.request.Request(login_url, data=form, headers={
+            "User-Agent": UA,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": login_url,
+            "Accept": "text/html",
+        })
+        try:
+            with self._opener.open(post, timeout=self.timeout) as response:
+                body = response.read().decode("utf-8", "replace")
+                final_url = response.geturl()
+                status = getattr(response, "status", 200)
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            body = exc.read().decode("utf-8", "replace")
+            final_url = getattr(exc, "url", login_url) or ""
+
+        if status == 401 or "authserver/login" in final_url:
+            tip = re.search(r'id="showErrorTip"[^>]*>([\s\S]{0,300}?)<', body)
+            detail = _clean(tip.group(1)) if tip else ""
+            raise PortalError("学号或密码错误" + ("（%s）" % detail if detail else ""))
+
+        if not self._has_session_cookie():
+            raise PortalError("登录流程结束但没有拿到门户会话，站点可能改版了")
 
     # -------------------------------------------------------------- HTTP
 
     def get(self, url, params=None):
         """GET 一页，返回解码后的 HTML；不碰任何写接口。"""
+        self.ensure_session()
         if params:
             sep = "&" if "?" in url else "?"
             url = url + sep + urllib.parse.urlencode(
@@ -162,7 +277,6 @@ class Portal:
             "User-Agent": UA,
             "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
             "Accept-Language": "zh-CN,zh;q=0.9",
-            "Cookie": self._cookie,
             "Referer": BASE + "/list.jsp?urltype=tree.TreeTempUrl&wbtreeid=%d" % self.tree,
         })
         try:
@@ -440,9 +554,13 @@ def _parse_detail(html, url=""):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="bupt_portal",
-        description="my.bupt.edu.cn 信息服务门户只读客户端（需要浏览器里的 Cookie）")
+        description="my.bupt.edu.cn 信息服务门户只读客户端（Cookie 或统一认证账号）")
     parser.add_argument("-c", "--cookie", default=os.environ.get("BUPT_COOKIE", ""),
                         help="JSESSIONID 或完整 Cookie 头；也可用环境变量 BUPT_COOKIE")
+    parser.add_argument("-u", "--user", default=os.environ.get("BUPT_USER", ""),
+                        help="学号，走统一认证登录；也可用环境变量 BUPT_USER")
+    parser.add_argument("-P", "--password", default=os.environ.get("BUPT_PWD", ""),
+                        help="密码；也可用环境变量 BUPT_PWD")
     parser.add_argument("-t", "--tree", type=int, default=DEFAULT_TREE,
                         help="栏目 ID，默认 1154（校内通知）")
     parser.add_argument("-p", "--pages", default="1", help="页码：1 / 2-5 / all")
@@ -468,7 +586,8 @@ def main(argv=None):
         return 0
 
     try:
-        portal = Portal(args.cookie, args.tree, delay=args.delay)
+        portal = Portal(args.cookie, args.tree, delay=args.delay,
+                        user=args.user, password=args.password)
         if args.detail:
             document = portal.detail(args.detail)
             if args.json_path:
