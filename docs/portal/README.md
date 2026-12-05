@@ -46,8 +46,12 @@
 
 ### 获取会话
 
-浏览器登录 <http://my.bupt.edu.cn>，从开发者工具 → Application → Cookies →
-`http://my.bupt.edu.cn` → `JSESSIONID` 复制值即可。
+两种方式，都只依赖统一认证：
+
+1. **直接拿 Cookie**：浏览器登录 <http://my.bupt.edu.cn>，开发者工具 →
+   Application → Cookies → `http://my.bupt.edu.cn` → `JSESSIONID` 复制值。
+2. **用账号密码登录**：按下面的链路自己走一遍，服务端会下发 `JSESSIONID`。
+   参考客户端实现了这条路（`--user` / `--password`）。
 
 ### 未登录时的两种表现（都要处理）
 
@@ -58,7 +62,7 @@
 第二种最容易踩坑：**只看响应体会误判成"这一页没有内容"**。正确做法是同时检查
 **最终 URL** 和页面结构（列表页必然包含 `newslist` 或 `totalpage`）。
 
-### 完整登录链路（供参考，参考客户端不实现）
+### 完整登录链路
 
 ```
 GET  /list.jsp?urltype=tree.TreeTempUrl&wbtreeid=1154
@@ -73,8 +77,23 @@ POST CAS（username / password / execution / _eventId=submit）
 和很多 SPA 站点不同，这里 ticket 是 **JSP 服务端兑换**的，回跳后立刻就有会话，
 不需要前端 JS 参与。所以只要能拿到 `JSESSIONID`，后面的请求都不需要再碰 CAS。
 
-> 参考客户端刻意**只支持 Cookie，不实现账号密码登录**：
-> 避免把密码带进脚本，也避免处理 `auth.bupt.edu.cn` 的老 TLS 兼容问题。
+### 实现这段登录会踩的坑（实测）
+
+1. **TLS 配置取决于运行时，别想当然。** 2026-12 复测：Python 3.14 /
+   OpenSSL 3.0 的**默认**上下文就能和 `auth.bupt.edu.cn` 握手（直接返回 200），
+   不需要放宽。但在更严格的运行时上同一条链会挂——Node 的 OpenSSL 3 默认
+   `SECLEVEL=2` 拒绝弱套件，Windows schannel 还会报 `SEC_E_NO_CREDENTIALS`。
+   换语言实现时先单独测这一步，别把"网络错误"当成"密码错误"。
+2. **密码错误时 CAS 返回 401 并停在登录页。** 判断成败要看 **HTTP 状态码**
+   和 **最终 URL**，不能只看页面里有没有某些标记。
+   这个站点的错误页里同样会带 JS 片段，靠"页面里有没有跳转脚本"判断会误判成登录成功。
+3. **登录链要跨 `my.bupt.edu.cn` 和 `auth.bupt.edu.cn` 两个域。**
+   Cookie 必须在整条重定向链上累积（尤其 `CASPRIVACY` / `CASTGC`），
+   否则带 ticket 回跳那一步换不到身份。
+4. **CAS 域也下发同名 `JSESSIONID`。** 判断"是否已登录门户"不能只看
+   Cookie 名字，要结合**域**：`auth.bupt.edu.cn` 的 `JSESSIONID` 不是门户会话，
+   拿它去请求 `my.bupt.edu.cn` 依然会被踢回登录页。
+5. **`execution` 每次登录页都会变**，必须现取现用，不能缓存。
 
 ## 栏目
 
@@ -88,10 +107,13 @@ POST CAS（username / password / execution / _eventId=submit）
 ## 参考实现
 
 本目录文档对应的参考客户端见仓库根目录 `bupt_portal.py`
-（Python 3.10+，仅标准库，Cookie 鉴权，只读）：
+（Python 3.10+，仅标准库，只读；Cookie 或账号密码登录）：
 
 ```bash
+# 方式一：浏览器里的 Cookie
 export BUPT_COOKIE="JSESSIONID=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+# 方式二：学号 + 密码（客户端自己走统一认证）
+export BUPT_USER=2026xxxxxx BUPT_PWD="****"
 
 python bupt_portal.py --columns            # 已知栏目
 python bupt_portal.py -p 1                 # 校内通知第 1 页
@@ -99,6 +121,9 @@ python bupt_portal.py -p 1-3 --clicks      # 带阅读量
 python bupt_portal.py -t 1300 -p 1         # 学术讲座
 python bupt_portal.py --detail 137558      # 正文
 python bupt_portal.py -p 1-5 --json out.json
+
+# 也可以在命令行直接给账号
+python bupt_portal.py -u 2026xxxxxx -P "****" -p 1
 ```
 
 ## 已知限制
