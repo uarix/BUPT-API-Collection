@@ -79,16 +79,21 @@ POST CAS（username / password / execution / _eventId=submit）
 
 ### 实现这段登录会踩的坑（实测）
 
-1. **`auth.bupt.edu.cn` 只认老 TLS。** 默认的 TLS 1.2+ 握手会失败，
-   需要放宽到 TLS 1.0 + `SECLEVEL=1`。Node 默认会拒绝，Python/OpenSSL 也
-   需要显式设置，否则这个环节会表现为"网络错误"而不是"登录失败"。
+1. **TLS 配置取决于运行时，别想当然。** 2026-12 复测：Python 3.14 /
+   OpenSSL 3.0 的**默认**上下文就能和 `auth.bupt.edu.cn` 握手（直接返回 200），
+   不需要放宽。但在更严格的运行时上同一条链会挂——Node 的 OpenSSL 3 默认
+   `SECLEVEL=2` 拒绝弱套件，Windows schannel 还会报 `SEC_E_NO_CREDENTIALS`。
+   换语言实现时先单独测这一步，别把"网络错误"当成"密码错误"。
 2. **密码错误时 CAS 返回 401 并停在登录页。** 判断成败要看 **HTTP 状态码**
    和 **最终 URL**，不能只看页面里有没有某些标记。
    这个站点的错误页里同样会带 JS 片段，靠"页面里有没有跳转脚本"判断会误判成登录成功。
 3. **登录链要跨 `my.bupt.edu.cn` 和 `auth.bupt.edu.cn` 两个域。**
    Cookie 必须在整条重定向链上累积（尤其 `CASPRIVACY` / `CASTGC`），
    否则带 ticket 回跳那一步换不到身份。
-4. **`execution` 每次登录页都会变**，必须现取现用，不能缓存。
+4. **CAS 域也下发同名 `JSESSIONID`。** 判断"是否已登录门户"不能只看
+   Cookie 名字，要结合**域**：`auth.bupt.edu.cn` 的 `JSESSIONID` 不是门户会话，
+   拿它去请求 `my.bupt.edu.cn` 依然会被踢回登录页。
+5. **`execution` 每次登录页都会变**，必须现取现用，不能缓存。
 
 ## 栏目
 

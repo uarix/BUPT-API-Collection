@@ -79,10 +79,16 @@ class PortalError(RuntimeError):
 # ------------------------------------------------------------------ 小工具
 
 def _ssl_context():
-    """auth.bupt.edu.cn 只认老 TLS；这里放宽到 TLS1.0 + SECLEVEL=1。
+    """给统一认证用的宽松 TLS 上下文。
 
-    门户本身只有 80 端口，用不到这段；但未登录时会被 302 到 CAS，
-    而 urllib 会跟过去，所以还是得能握手。
+    2026-12 实测：Python 3.14 / OpenSSL 3.0 的**默认**配置就能和
+    auth.bupt.edu.cn 握手（默认上下文直接返回 200），所以下面这些放宽
+    在当前环境并不是必需的。
+
+    仍然放宽最低版本和套件，是因为同一条登录链在更严格的运行时上会挂
+    （Node 的 OpenSSL 3 默认 SECLEVEL=2 会拒绝弱套件，Windows schannel
+    还会报 SEC_E_NO_CREDENTIALS）。保留这段是为了换语言/换环境时不用重踩。
+    门户本身只有 80 端口，用不到它；只有被 302 到 CAS 时才走到。
     """
     import warnings
 
@@ -133,8 +139,8 @@ def _normalise_cookie(cookie):
     return text
 
 
-def _fill_jar(jar, cookie):
-    """把 'a=1; b=2' 这样的串灌进 cookie jar，作用域限定在门户域。"""
+def _fill_jar(jar, cookie, host):
+    """把 'a=1; b=2' 这样的串灌进 cookie jar，作用域限定在门户主机。"""
     for part in cookie.split(";"):
         if "=" not in part:
             continue
@@ -144,7 +150,7 @@ def _fill_jar(jar, cookie):
             continue
         jar.set_cookie(http.cookiejar.Cookie(
             version=0, name=name, value=value, port=None, port_specified=False,
-            domain="my.bupt.edu.cn", domain_specified=False, domain_initial_dot=False,
+            domain=host, domain_specified=False, domain_initial_dot=False,
             path="/", path_specified=True, secure=False, expires=None,
             discard=True, comment=None, comment_url=None, rest={}, rfc2109=False))
 
@@ -164,14 +170,15 @@ class Portal:
         self.timeout = float(timeout)
         self.user = (user or "").strip()
         self.password = password or ""
-        self._login_task = None
+        self._host = (urllib.parse.urlparse(BASE).hostname
+                      or "my.bupt.edu.cn").lower()
 
         self._jar = http.cookiejar.CookieJar()
         self._opener = urllib.request.build_opener(
             urllib.request.HTTPSHandler(context=_ssl_context()),
             urllib.request.HTTPCookieProcessor(self._jar))
         if cookie:
-            _fill_jar(self._jar, _normalise_cookie(cookie))
+            _fill_jar(self._jar, _normalise_cookie(cookie), self._host)
 
     @classmethod
     def from_cookie(cls, cookie, tree=DEFAULT_TREE, **kwargs):
@@ -186,29 +193,31 @@ class Portal:
     def name(self):
         return self.column["name"]
 
-    @property
-    def can_authenticate(self):
-        return self._has_session_cookie() or bool(self.user and self.password)
-
     def _has_session_cookie(self):
+        """门户的 JSESSIONID 是否已在 jar 里。
+
+        必须按主机匹配：CAS（auth.bupt.edu.cn）自己的会话 Cookie 也叫
+        JSESSIONID，只看名字会把"还没登录"误判成"已登录"。
+        """
         for item in self._jar:
-            if item.name.upper() == "JSESSIONID" and "my.bupt" in (item.domain or ""):
+            if item.name.upper() != "JSESSIONID":
+                continue
+            domain = (item.domain or "").lstrip(".").lower()
+            # 空域 = 没限制；否则按 cookie 的域规则双向匹配（host 是域的子域、
+            # 或者域是 host 的子域，都算这个 cookie 能带上）。
+            if (domain == "" or domain == self._host
+                    or self._host.endswith("." + domain)
+                    or domain.endswith("." + self._host)):
                 return True
         return False
 
     def ensure_session(self):
-        """没有会话时用账号密码登录；并发调用只会登录一次。"""
+        """没有会话时用账号密码登录一次。"""
         if self._has_session_cookie():
             return
         if not (self.user and self.password):
             raise PortalError("缺少登录信息：需要 cookie，或学号 + 密码")
-        if self._login_task is None:
-            try:
-                self.login()
-            except Exception:
-                self._login_task = None
-                raise
-        return
+        self.login()
 
     def login(self):
         """走统一认证拿门户会话。
@@ -227,6 +236,11 @@ class Portal:
             login_url = response.geturl()
 
         if "authserver/login" not in login_url:
+            # 没被踢到 CAS，说明统一认证那边认为我们已登录；但门户会话还是要在。
+            if not self._has_session_cookie():
+                raise PortalError(
+                    "统一认证已登录，但没有拿到门户会话（换票可能失败），"
+                    "请重试或改用 --cookie")
             return
 
         execution = re.search(r'name="execution"\s+value="([^"]+)"', page)
